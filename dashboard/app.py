@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from dash import Dash, dcc, html, Input, Output, State, ctx, dash_table, ALL, no_update
 import dash_bootstrap_components as dbc
 from functools import lru_cache
@@ -118,6 +119,35 @@ def indice_etiquetas(columna):
 INDICES = {campo: indice_etiquetas(campo) for campo in ("genres", "country")}
 TITULOS_POR_ANIO = combined["year_added"].value_counts().sort_index()
 
+GENEROS_EXCLUIDOS = {"Unknown", "unknown", ""}
+
+
+def stats_genero(sub_df, min_titulos=1):
+    """Por género: títulos únicos, popularidad mediana y puestos.
+    rank_vol se calcula con todos los géneros; rank_pop solo con los que
+    cumplen min_titulos (los demás quedan con NaN y no compiten)."""
+    g = sub_df[["uid", "genres", "popularity"]].dropna(subset=["genres", "popularity"]).copy()
+    g["Género"] = g["genres"].str.split(",")
+    g = g.explode("Género")
+    g["Género"] = g["Género"].str.strip()
+    g = g[~g["Género"].isin(GENEROS_EXCLUIDOS)].drop_duplicates(["uid", "Género"])
+    st = (g.groupby("Género")["popularity"]
+            .agg(Cantidad="size", PopMed="median").reset_index())
+    st["rank_vol"] = st["Cantidad"].rank(ascending=False, method="min").astype(int)
+    elegibles = st["Cantidad"] >= min_titulos
+    st["rank_pop"] = st["PopMed"].where(elegibles).rank(ascending=False, method="min")
+    st["n_elegibles"] = int(elegibles.sum())
+    return st
+
+
+def formatos_de(tipo):
+    """Formatos a analizar por separado: la popularidad TMDB de series
+    (mediana ~36) es ~3 veces la de películas (~11), no se mezclan."""
+    if tipo == "Película":
+        return [("Película", C_MOVIE)]
+    if tipo == "Serie":
+        return [("Serie", C_SHOW)]
+    return [("Película", C_MOVIE), ("Serie", C_SHOW)]
 
 def seleccion(valores):
     if isinstance(valores, str):
@@ -204,7 +234,7 @@ def kpi_card(label, value, subtitle="", color=C_ACCENT1, icon=""):
 # ══════════════════════════════════════════════════════════════════
 # GENERADOR DE INFOGRAFÍA
 # ══════════════════════════════════════════════════════════════════
-def generar_infografia_png(tipo, year_range, top_n=5, min_votos=30, genero=None, pais=None, idioma=None, cruces=None):
+def generar_infografia_png(tipo, year_range, top_n=5, min_votos=30, genero=None, pais=None, idioma=None, cruces=None, min_titulos=30):
     import base64
     import io
     import textwrap
@@ -289,9 +319,13 @@ def generar_infografia_png(tipo, year_range, top_n=5, min_votos=30, genero=None,
         )
         .reset_index()
     )
-    resumen["puesto_pop"] = resumen["popularidad"].rank(
-        ascending=False, method="min"
-    )
+    # Puesto en popularidad: mediana, por formato y con mínimo de títulos
+    # por género (mismo criterio que la vista Popularidad del dashboard).
+    min_titulos = max(1, int(min_titulos or 1))
+    puestos = {}
+    for tipo_val, _ in formatos_de(tipo):
+        st = stats_genero(df[df["type_label"] == tipo_val], min_titulos)
+        puestos[tipo_val] = st.set_index("Género")[["rank_pop", "n_elegibles"]]
     resumen = resumen.sort_values(
         ["cantidad", "genero"], ascending=[False, True]
     )
@@ -442,12 +476,15 @@ def generar_infografia_png(tipo, year_range, top_n=5, min_votos=30, genero=None,
 
             lider = resumen.iloc[0]
             nombre = traducciones.get(lider["genero"], lider["genero"])
-            if pd.notna(lider["puesto_pop"]):
-                hallazgo = (
-                    f"{nombre}: #1 en cantidad y "
-                    f"#{int(lider['puesto_pop'])} de {len(resumen)} "
-                    "en popularidad promedio."
-                )
+            partes = []
+            for tipo_val, tabla in puestos.items():
+                if lider["genero"] in tabla.index and pd.notna(tabla.loc[lider["genero"], "rank_pop"]):
+                    fila_p = tabla.loc[lider["genero"]]
+                    etiqueta = {"Película": "películas", "Serie": "series"}[tipo_val]
+                    partes.append(f"#{int(fila_p['rank_pop'])} de {int(fila_p['n_elegibles'])} en {etiqueta}")
+            if partes:
+                hallazgo = (f"{nombre}: #1 en cantidad, pero en popularidad mediana es "
+                            + " y ".join(partes) + f" (géneros con ≥ {min_titulos} títulos).")
             else:
                 hallazgo = f"{nombre} lidera en cantidad de títulos."
 
@@ -683,7 +720,7 @@ sidebar_header = html.Div([
         html.Div("StreamView", style={
             "fontSize":"15px","fontWeight":"800","color":C_TEXT_SIDEBAR,"letterSpacing":"-0.3px"
         }),
-        html.Div("Analytics EP1", style={
+        html.Div("Analytics EFT", style={
             "fontSize":"10px","color":C_MUTED_SIDEBAR,"letterSpacing":"0.5px"
         }),
     ]),
@@ -772,7 +809,7 @@ sidebar_body = html.Div([
     html.Div("Mín. títulos/género", style={
         "fontSize":"11px","fontWeight":"600","color":C_TEXT_SIDEBAR,"marginBottom":"6px"
     }),
-    html.Div("Para la matriz de oportunidades.", style={
+    html.Div("Aplica a rankings de popularidad por género, bump chart, matriz e infografía.", style={
         "fontSize":"9px","color":C_MUTED_SIDEBAR,"marginBottom":"6px","lineHeight":"1.4"
     }),
     dcc.Slider(
@@ -991,8 +1028,8 @@ def update_kpis(tipo, years, genero=None, pais=None, idioma=None, cruces=None):
     ser      = len(df[df["type_label"]=="Serie"])
     paises   = int(df["country"].dropna().str.split(", ").explode().nunique())
     idiomas  = int(df["language"].nunique())
-    pop_avg  = df["popularity"].mean()
-    val_avg  = df["vote_average"].mean()
+    pop_med  = df["popularity"].median()
+    val_avg  = df.loc[df["vote_average"] > 0, "vote_average"].mean()
 
     inicio, fin = years or (YEAR_MIN, YEAR_MAX)
     base_periodo = int(TITULOS_POR_ANIO.loc[inicio:fin].sum())
@@ -1004,7 +1041,7 @@ def update_kpis(tipo, years, genero=None, pais=None, idioma=None, cruces=None):
         ("Series",             f"{ser:,}",          f"{ser/total:.0%} del total" if total else "Sin títulos", C_SHOW),
         ("Países",             f"{paises}",          "países productores",       C_ACCENT4),
         ("Idiomas",            f"{idiomas}",         "idiomas disponibles",      C_ACCENT3),
-        ("Popularidad Prom.",  f"{pop_avg:.1f}" if pd.notna(pop_avg) else "—",    "índice TMDB relativo",     C_TEXT),
+        ("Popularidad mediana", f"{pop_med:.1f}" if pd.notna(pop_med) else "—", "índice TMDB relativo", C_TEXT),
         ("Calificación Prom.", f"{val_avg:.2f}/10" if pd.notna(val_avg) else "—", "escala 0–10",              C_TEXT),
     ]
 
@@ -1063,11 +1100,12 @@ def toggle_modal(*_):
     State("filtro-pais", "value"),
     State("filtro-idioma", "value"),
     State("cruces", "data"),
+    State("filtro-min-titulos-genero", "value"),
     prevent_initial_call=True,
 )
-def descargar_png(n_clicks, tipo, year_range, top_n, min_votos, genero=None, pais=None, idioma=None, cruces=None):
+def descargar_png(n_clicks, tipo, year_range, top_n, min_votos, genero=None, pais=None, idioma=None, cruces=None, min_titulos=30):
     png_b64 = generar_infografia_png(
-        tipo, year_range, top_n, min_votos, genero, pais, idioma, cruces
+        tipo, year_range, top_n, min_votos, genero, pais, idioma, cruces, min_titulos
     )
     png_bytes = base64.b64decode(png_b64)
     tipo_label = tipo.lower().replace("é","e").replace("í","i") if tipo and tipo != "Todos" else "catalogo"
@@ -1086,12 +1124,13 @@ def descargar_png(n_clicks, tipo, year_range, top_n, min_votos, genero=None, pai
     State("filtro-pais", "value"),
     State("filtro-idioma", "value"),
     State("cruces", "data"),
+    State("filtro-min-titulos-genero", "value"),
     prevent_initial_call=True,
 )
-def descargar_pdf(n_clicks, tipo, year_range, top_n, min_votos, genero=None, pais=None, idioma=None, cruces=None):
+def descargar_pdf(n_clicks, tipo, year_range, top_n, min_votos, genero=None, pais=None, idioma=None, cruces=None, min_titulos=30):
     from PIL import Image
     png_b64 = generar_infografia_png(
-        tipo, year_range, top_n, min_votos, genero, pais, idioma, cruces
+        tipo, year_range, top_n, min_votos, genero, pais, idioma, cruces, min_titulos
     )
     png_bytes = base64.b64decode(png_b64)
     img = Image.open(io.BytesIO(png_bytes))
@@ -1185,6 +1224,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
         return card(html.P("No hay títulos con esta combinación de filtros. Prueba quitar uno o ampliar los años."))
 
     tc = CHART_THEMES.get(theme, CHART_THEMES["dark"])
+    nombre_tipo = {"Serie": "Series", "Película": "Películas"}.get(tipo, "Películas y series")
     BG_CHART, C_TEXT, C_MUTED, C_BORDER = tc["bg"], tc["text"], tc["muted"], tc["border"]
 
     # ══ CATÁLOGO ══════════════════════════════════════════════════
@@ -1209,7 +1249,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
         lay["xaxis"]["title"] = "Cantidad de títulos"
         lay["yaxis"]["title"] = ""
         lay["xaxis"]["showgrid"] = False
-        fig_tipo.update_layout(**lay, xaxis_range=[0, counts["Cantidad"].max()*1.22])
+        fig_tipo.update_layout(**lay, xaxis_range=[0, counts["Cantidad"].max()*1.6])
 
         rows_g = []
         for _, row in df.dropna(subset=["genres"]).iterrows():
@@ -1232,7 +1272,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             textposition="outside", textfont=dict(color=C_TEXT, size=10),
             hovertemplate="%{y}: %{x:,} contenidos<extra></extra>",
         ))
-        lay2 = base_layout(f"Top {top_n} géneros — ¿Cuáles dominan el catálogo?", bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
+        lay2 = base_layout(f"Top {top_n} géneros ({nombre_tipo}) — ¿Cuáles dominan el catálogo?", bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
         lay2["xaxis"]["title"] = "Cantidad de contenidos"
         lay2["yaxis"]["title"] = ""
         lay2["xaxis"]["showgrid"] = False
@@ -1282,84 +1322,62 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
         if len(foco) > 35:
             foco = f"{len(seleccion(pais))} países seleccionados"
         def marca_pais(valores):
-            return dict(color=[azul if p in destacados else gris for p in valores],
+            return dict(color=[azul if (not destacados or p in destacados) else gris for p in valores],
                         line=dict(width=[2 if p == pais_clic else 0 for p in valores], color=C_TEXT))
 
         paises_s = df["country"].dropna().str.split(", ").explode().str.strip()
 
-        rows_cg = []
-        for _, row in df.dropna(subset=["country", "genres"]).iterrows():
-            pop = row["popularity"]
-            if pd.isna(pop):
-                continue
-            for c in row["country"].split(", "):
-                c = c.strip()
-                if c:
-                    for g in row["genres"].split(", "):
-                        g = g.strip()
-                        if g:
-                            rows_cg.append({"País": c, "Género": g, "popularity": pop})
-
+        MIN_TIT_PAIS = 30          # mismo umbral que el ranking de calificación por país
+        MIN_TIT_PAIS_GEN = 10      # mínimo para elegir el género de mayor popularidad del país
         fig_gen_pais = go.Figure()
-        if rows_cg:
-            cgdf = pd.DataFrame(rows_cg)
-            pais_count = paises_s.value_counts()
-            paises_validos = pais_count[pais_count >= 5].index.tolist()
-            cgdf = cgdf[cgdf["País"].isin(paises_validos)]
+        base_pais = df.dropna(subset=["country", "popularity"])[["uid", "country", "genres", "popularity"]].copy()
+        base_pais["País"] = base_pais["country"].str.split(",")
+        base_pais = base_pais.explode("País")
+        base_pais["País"] = base_pais["País"].str.strip()
+        base_pais = base_pais[base_pais["País"].ne("")].drop_duplicates(["uid", "País"])
 
-            if len(cgdf) > 0:
-                pop_pais = (
-                    cgdf.groupby("País")["popularity"]
-                    .mean().reset_index()
-                    .rename(columns={"popularity": "PopProm"})
-                )
-                gpc = (
-                    cgdf.groupby(["País", "Género"])["popularity"]
-                    .mean().reset_index()
-                    .sort_values(["País", "popularity", "Género"], ascending=[True, False, True])
-                )
-                genero_dom = (
-                    gpc.groupby("País").first().reset_index()[["País", "Género"]]
-                )
-                df_plot = pop_pais.merge(genero_dom, on="País")
-                df_plot = df_plot.sort_values("PopProm", ascending=False).head(top_n)
-                df_plot = df_plot.sort_values("PopProm")
+        pop_pais = (base_pais.groupby("País")["popularity"]
+                    .agg(N="size", PopMed="median").reset_index())
+        pop_pais = pop_pais[pop_pais["N"] >= MIN_TIT_PAIS]
 
-                fig_gen_pais.add_trace(go.Bar(
-                    x=df_plot["PopProm"], y=df_plot["País"], orientation="h",
-                    marker=marca_pais(df_plot["País"]),
-                    text=[f"{g}  ·  {v:.1f}" for g, v in zip(df_plot["Género"], df_plot["PopProm"])],
-                    textposition="outside", textfont=dict(color=C_TEXT, size=9),
-                    hovertemplate=(
-                        "<b>%{y}</b><br>Popularidad promedio: %{x:.1f}<br>"
-                        "Género dominante: %{customdata}<extra></extra>"
-                    ),
-                    customdata=df_plot["Género"],
-                ))
-                lay_gp = base_layout(f"Popularidad promedio por país — top {top_n}",
-                                     bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
-                lay_gp["xaxis"]["title"] = "Popularidad promedio (todos los títulos del país)"
-                lay_gp["yaxis"]["title"] = ""
-                lay_gp["xaxis"]["showgrid"] = True
-                lay_gp["margin"] = dict(l=8, r=100, t=48, b=8)
-                lay_gp["showlegend"] = False
-                max_pop = df_plot["PopProm"].max() if len(df_plot) > 0 else 1
-                fig_gen_pais.update_layout(**lay_gp, xaxis_range=[0, max_pop * 1.28])
-            else:
-                lay_gp = base_layout("Popularidad promedio por país",
-                                     bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
-                fig_gen_pais.update_layout(**lay_gp)
-                fig_gen_pais.add_annotation(
-                    text="Sin datos suficientes (mín. 5 títulos por país)",
-                    xref="paper", yref="paper", x=0.5, y=0.5,
-                    showarrow=False, font=dict(color=C_MUTED, size=13)
-                )
+        if len(pop_pais) > 0:
+            pg = base_pais[base_pais["País"].isin(pop_pais["País"])].dropna(subset=["genres"]).copy()
+            pg["Género"] = pg["genres"].str.split(",")
+            pg = pg.explode("Género")
+            pg["Género"] = pg["Género"].str.strip()
+            pg = pg[~pg["Género"].isin(GENEROS_EXCLUIDOS)]
+            gpc = (pg.groupby(["País", "Género"])["popularity"]
+                   .agg(N="size", PopMed="median").reset_index())
+            gpc = gpc[gpc["N"] >= MIN_TIT_PAIS_GEN].sort_values(
+                ["País", "PopMed", "Género"], ascending=[True, False, True])
+            genero_dom = gpc.groupby("País").first().reset_index()[["País", "Género"]]
+            df_plot = pop_pais.merge(genero_dom, on="País", how="left")
+            df_plot["Género"] = df_plot["Género"].fillna("—")
+            df_plot = df_plot.sort_values("PopMed", ascending=False).head(top_n).sort_values("PopMed")
+
+            fig_gen_pais.add_trace(go.Bar(
+                x=df_plot["PopMed"], y=df_plot["País"], orientation="h",
+                marker=marca_pais(df_plot["País"]),
+                text=[f"{g}  ·  {v:.1f}" for g, v in zip(df_plot["Género"], df_plot["PopMed"])],
+                textposition="outside", textfont=dict(color=C_TEXT, size=9),
+                customdata=np.column_stack([df_plot["Género"], df_plot["N"]]),
+                hovertemplate=("<b>%{y}</b><br>Popularidad mediana: %{x:.1f}<br>"
+                               "Títulos: %{customdata[1]:,}<br>"
+                               "Género de mayor popularidad: %{customdata[0]}<extra></extra>"),
+            ))
+            lay_gp = base_layout(f"Popularidad mediana por país — {nombre_tipo} · top {top_n} (mín. {MIN_TIT_PAIS} títulos)",
+                                 bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
+            lay_gp["xaxis"]["title"] = f"Popularidad mediana ({unidad} del país)"
+            lay_gp["yaxis"]["title"] = ""
+            lay_gp["margin"] = dict(l=8, r=100, t=48, b=8)
+            lay_gp["showlegend"] = False
+            fig_gen_pais.update_layout(**lay_gp, xaxis_range=[0, df_plot["PopMed"].max() * 1.28])
         else:
-            lay_gp = base_layout("Popularidad promedio por país",
+            lay_gp = base_layout("Popularidad mediana por país",
                                  bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
             fig_gen_pais.update_layout(**lay_gp)
             fig_gen_pais.add_annotation(
-                text="Sin datos disponibles",
+                text=f"Sin datos suficientes (mín. {MIN_TIT_PAIS} títulos por país)",
                 xref="paper", yref="paper", x=0.5, y=0.5,
                 showarrow=False, font=dict(color=C_MUTED, size=13)
             )
@@ -1378,7 +1396,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             textposition="outside", textfont=dict(color=C_TEXT, size=10),
             hovertemplate="%{y} · %{customdata}<br>%{x:,} títulos del segmento<extra></extra>",
         ))
-        lay_p = base_layout(f"Top {top_n} países productores",
+        lay_p = base_layout(f"Top {top_n} países productores — {nombre_tipo}",
                             bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
         lay_p["xaxis"]["title"] = "Cantidad de títulos"
         lay_p["yaxis"]["title"] = ""
@@ -1394,12 +1412,12 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
         idiomas_activos = {LANG_MAP.get(v, v) for v in seleccion(idioma)}
         fig_lang = go.Figure(go.Bar(
             x=lang_s["Cantidad"], y=lang_s["Idioma"], orientation="h",
-            marker=dict(color=[azul if etiqueta in idiomas_activos else gris for etiqueta in lang_s["Idioma"]]),
+            marker=dict(color=[azul if (not idiomas_activos or etiqueta in idiomas_activos) else gris for etiqueta in lang_s["Idioma"]]),
             text=lang_s["Cantidad"].apply(lambda x: f"{x:,}"),
             textposition="outside", textfont=dict(color=C_TEXT, size=10),
             hovertemplate="%{y}: %{x:,} contenidos<extra></extra>",
         ))
-        lay_l = base_layout(f"Top {top_n} idiomas disponibles",
+        lay_l = base_layout(f"Top {top_n} idiomas — {nombre_tipo}",
                             bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
         if foco:
             lay_l["title"]["text"] = f"Idiomas de {len(df):,} {unidad} · {foco} (top {top_n})"
@@ -1413,7 +1431,8 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             ("Países seleccionados en azul · Coproductores adicionales en gris. " if destacados else "")
             + ("El borde indica el país elegido con un clic. " if pais_clic else "")
             + "Una coproducción cuenta en cada país participante. "
-            "El género más popular se determina por popularidad promedio (mín. 5 títulos por país).",
+            "Popularidad = mediana del índice TMDB (mín. 30 títulos por país); el género indicado es el de mayor popularidad mediana del país (mín. 10 títulos). "
+            "Con «Todos» se mezclan películas y series: para comparar sin ese efecto, filtra por tipo.",
             style={"fontSize": "10px", "color": C_MUTED, "marginTop": "10px"}
         )
 
@@ -1440,83 +1459,77 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
         min_votos = int(min_votos) if min_votos else 0
         min_gen   = int(min_titulos_genero) if min_titulos_genero else 30
 
-        # ── Bump chart (existente) ───────────────────────────────
-        rows_g_pop = []
-        for _, row in df.dropna(subset=["genres"]).iterrows():
-            for g in row["genres"].split(", "):
-                rows_g_pop.append({"Género": g, "popularity": row["popularity"]})
-        gpdf = pd.DataFrame(rows_g_pop)
-
-        insight_banner = None
-        fig_bump = go.Figure()
-
-        if len(gpdf) > 0 and gpdf["Género"].nunique() >= 2:
-            vol = gpdf.groupby("Género").size().rename("Cantidad")
-            pop = gpdf.groupby("Género")["popularity"].mean().rename("PopProm")
-            rank_df = pd.concat([vol, pop], axis=1).reset_index()
-            rank_df["rank_vol"] = rank_df["Cantidad"].rank(ascending=False, method="min").astype(int)
-            rank_df["rank_pop"] = rank_df["PopProm"].rank(ascending=False, method="min").astype(int)
-            n_generos = len(rank_df)
-
-            n_mostrar = max(3, min(top_n, 6))
-            plot_df = rank_df.nsmallest(n_mostrar, "rank_vol").sort_values("rank_vol")
+                # ── Bump chart: volumen vs. popularidad mediana, por formato ──
+        # Mediana (la popularidad es muy asimétrica), mínimo de títulos por
+        # género y un gráfico por formato para no mezclar escalas TMDB.
+        n_mostrar = max(3, min(top_n, 6))
+        figs_bump, frases = [], []
+        for tipo_val, color_fmt in formatos_de(tipo):
+            st = stats_genero(df[df["type_label"] == tipo_val], min_gen)
+            st = st.dropna(subset=["rank_pop"])  # solo géneros con >= min_gen títulos
+            if len(st) < 2:
+                continue
+            # Recalcular puestos entre los géneros comparables
+            st["rank_vol"] = st["Cantidad"].rank(ascending=False, method="min").astype(int)
+            st["rank_pop"] = st["rank_pop"].astype(int)
+            n_generos = len(st)
+            plot_df = st.nsmallest(n_mostrar, "rank_vol").sort_values("rank_vol")
             lider = plot_df.iloc[0]
 
+            fig_b = go.Figure()
             for _, r in plot_df.iterrows():
                 es_lider = r["Género"] == lider["Género"]
                 color_line = C_HIGHLIGHT if es_lider else C_MUTED
-                width_line = 4 if es_lider else 1.5
-                op = 0.95 if es_lider else 0.45
-                if es_lider:
-                    texto = [f"#{int(r['rank_vol'])} {r['Género']}", f"#{int(r['rank_pop'])}"]
-                    pos_texto = ["middle left", "middle right"]
-                else:
-                    texto = [r["Género"], ""]
-                    pos_texto = ["middle left", "middle right"]
-                fig_bump.add_trace(go.Scatter(
+                fig_b.add_trace(go.Scatter(
                     x=["Ranking por volumen", "Ranking por popularidad"],
                     y=[r["rank_vol"], r["rank_pop"]],
                     mode="lines+markers+text",
-                    line=dict(color=color_line, width=width_line),
+                    line=dict(color=color_line, width=4 if es_lider else 1.5),
                     marker=dict(color=color_line, size=7),
-                    text=texto, textposition=pos_texto,
+                    text=([f"#{int(r['rank_vol'])} {r['Género']}", f"#{int(r['rank_pop'])}"]
+                          if es_lider else [r["Género"], f"#{int(r['rank_pop'])}"]),
+                    textposition=["middle left", "middle right"],
                     textfont=dict(color=color_line, size=12 if es_lider else 9.5),
-                    opacity=op,
-                    hovertemplate=f"<b>{r['Género']}</b><br>Puesto por volumen: #{int(r['rank_vol'])}<br>"
-                                  f"Puesto por popularidad: #{int(r['rank_pop'])} de {n_generos}<extra></extra>",
+                    opacity=0.95 if es_lider else 0.45,
+                    hovertemplate=(f"<b>{r['Género']}</b><br>Títulos: {int(r['Cantidad']):,}<br>"
+                                   f"Puesto por volumen: #{int(r['rank_vol'])}<br>"
+                                   f"Popularidad mediana: {r['PopMed']:.1f} "
+                                   f"(#{int(r['rank_pop'])} de {n_generos})<extra></extra>"),
                     showlegend=False,
                 ))
+            lay_b = base_layout(f"{tipo_val}s · volumen vs. popularidad mediana "
+                                f"({n_generos} géneros con ≥ {min_gen} títulos)",
+                                bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
+            lay_b["yaxis"]["autorange"] = "reversed"
+            lay_b["yaxis"]["title"] = "Puesto (1 = líder)"
+            lay_b["xaxis"]["showgrid"] = False
+            lay_b["xaxis"]["range"] = [-0.35, 1.15]
+            lay_b["margin"] = dict(l=150, r=50, t=44, b=8)
+            fig_b.update_layout(**lay_b)
+            figs_bump.append(fig_b)
 
-            lay_bump = base_layout("El género que domina el catálogo, ¿domina también el interés del público?",
-                                    bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
-            lay_bump["yaxis"]["autorange"] = "reversed"
-            lay_bump["yaxis"]["title"] = "Puesto en el ranking (1 = líder)"
-            lay_bump["xaxis"]["showgrid"] = False
-            lay_bump["margin"] = dict(l=150, r=70, t=44, b=8)
-            lay_bump["xaxis"]["range"] = [-0.35, 1.15]
-            fig_bump.update_layout(**lay_bump)
-
-            salto = int(lider["rank_pop"] - lider["rank_vol"])
-            if salto > 0:
-                texto_banner = (f"{lider['Género']} lidera el catálogo en volumen (puesto #1) pero cae al puesto "
-                                 f"#{int(lider['rank_pop'])} de {n_generos} en popularidad promedio.")
+            if lider["rank_pop"] > lider["rank_vol"]:
+                frases.append(f"en {tipo_val.lower()}s, {lider['Género']} es #1 en volumen pero "
+                              f"#{int(lider['rank_pop'])} de {n_generos} en popularidad mediana")
             else:
-                texto_banner = (f"{lider['Género']} lidera tanto en volumen como en popularidad — "
-                                 f"en este subconjunto filtrado, ambos rankings coinciden.")
-            insight_banner = html.Div(texto_banner, style={
-                "fontSize":"13px","fontWeight":"700","color":C_HIGHLIGHT,
-                "padding":"10px 16px","marginBottom":"12px",
-                "backgroundColor":"rgba(245,166,35,0.10)","borderRadius":"10px",
-                "border":"1px solid rgba(245,166,35,0.35)",
-            })
+                frases.append(f"en {tipo_val.lower()}s, {lider['Género']} lidera en volumen y en popularidad mediana")
 
         bloque_hallazgo = []
-        if insight_banner is not None:
+        if figs_bump:
+            detalle = "; ".join(frases)
+            texto_banner = detalle[0].upper() + detalle[1:] + "."
             bloque_hallazgo = [
-                insight_banner,
+                html.Div(texto_banner, style={
+                    "fontSize":"13px","fontWeight":"700","color":C_HIGHLIGHT,
+                    "padding":"10px 16px","marginBottom":"12px",
+                    "backgroundColor":"rgba(245,166,35,0.10)","borderRadius":"10px",
+                    "border":"1px solid rgba(245,166,35,0.35)",
+                }),
                 dbc.Row([
-                    dbc.Col(card(dcc.Graph(figure=fig_bump, config={"displayModeBar": False, "responsive": True},
-                                 style={"height": "340px"}), padding="16px"), width=12),
+                    dbc.Col(card(dcc.Graph(figure=f, config={"displayModeBar": False, "responsive": True},
+                                           style={"height": "320px"}), padding="16px"),
+                            xs=12, lg=12 if len(figs_bump) == 1 else 6)
+                    for f in figs_bump
                 ], className="g-3 mb-3"),
             ]
 
@@ -1615,6 +1628,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
                     y=d["vote_average"],
                     mode="markers",
                     name=f"{tipo_val} ({'círculo' if simbolo == 'circle' else 'rombo'})",
+                    showlegend=False,
                     marker=dict(color=d["cuadrante"].map(colores_accion), symbol=simbolo, size=6, opacity=0.9,
                                 line=dict(color="rgba(0,0,0,0)")),
                     customdata=np.column_stack([
@@ -1643,11 +1657,21 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
                 annotation_text=f"Med. cal. {med_val:.2f}",
                 annotation_font=dict(size=9, color=C_MUTED),
             )
-            fig_sc.add_vline(
-                x=med_pop, line_dash="dot", line_color=C_MUTED, opacity=0.6,
-                annotation_text=f"Med. pop. {med_pop:.1f}",
-                annotation_font=dict(size=9, color=C_MUTED),
+            # En eje log, la anotación de add_vline se ubica mal (estira el eje hasta 10^mediana),
+            # por eso la línea va sin texto y la etiqueta se agrega aparte en unidades log10.
+            fig_sc.add_vline(x=med_pop, line_dash="dot", line_color=C_MUTED, opacity=0.6)
+            fig_sc.add_annotation(
+                x=np.log10(med_pop), xref="x", y=1, yref="paper", yanchor="bottom",
+                text=f"Med. pop. {med_pop:.1f}", showarrow=False,
+                font=dict(size=9, color=C_MUTED),
             )
+            # Leyenda neutra: la forma indica el formato; el color, el cuadrante.
+            for tipo_val, simbolo in simbolos.items():
+                fig_sc.add_trace(go.Scatter(
+                    x=[None], y=[None], mode="markers",
+                    marker=dict(color=C_MUTED, symbol=simbolo, size=8),
+                    name=f"{tipo_val} ({'círculo' if simbolo == 'circle' else 'rombo'})",
+                ))
 
             lay_sc = base_layout(
                 f"Popularidad vs. Valoración — {n_total_elig:,} títulos elegibles "
@@ -1656,6 +1680,8 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             )
             lay_sc["xaxis"]["title"] = "Popularidad TMDB (escala logarítmica)"
             lay_sc["xaxis"]["type"] = "log"
+            lay_sc["xaxis"]["range"] = [np.log10(df_elig["popularity"].min() * 0.8),
+                                        np.log10(df_elig["popularity"].max() * 1.25)]
             lay_sc["yaxis"]["title"] = "Calificación (0–10)"
             lay_sc["yaxis"]["range"] = [0, 10.5]
             lay_sc["showlegend"] = True
@@ -1664,10 +1690,10 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
 
             # Etiquetas de cuadrantes en las esquinas
             cuad_labels = [
-                (0.98, 0.98, "Alta pop · Alta cal\nCandidatos para destacar",  "right", "top"),
-                (0.02, 0.98, "Baja pop · Alta cal\nExplorar descubrimiento", "left",  "top"),
-                (0.98, 0.02, "Alta pop · Baja cal\nRevisar expectativas",       "right", "bottom"),
-                (0.02, 0.02, "Baja pop · Baja cal\nMenor prioridad inicial",    "left",  "bottom"),
+                (0.98, 0.98, "Alta pop · Alta cal<br>Candidatos para destacar",  "right", "top"),
+                (0.02, 0.98, "Baja pop · Alta cal<br>Explorar descubrimiento", "left",  "top"),
+                (0.98, 0.02, "Alta pop · Baja cal<br>Revisar expectativas",       "right", "bottom"),
+                (0.02, 0.02, "Baja pop · Baja cal<br>Menor prioridad inicial",    "left",  "bottom"),
             ]
             for xr, yr, txt, xa, ya in cuad_labels:
                 fig_sc.add_annotation(
@@ -1718,7 +1744,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             df_tabla_show["Votos"] = df_tabla_show["Votos"].fillna(0).astype(int)
             df_tabla_show["Estreno"] = df_tabla_show["Estreno"].fillna("—").astype(str).str.replace(".0","",regex=False)
             df_tabla_show["Géneros"] = df_tabla_show["Géneros"].fillna("—")
-            df_tabla_show = df_tabla_show.sort_values("Popularidad", ascending=False)
+            df_tabla_show = df_tabla_show.sort_values(["Votos", "Calificación"], ascending=False)
 
             tabla_style_header = {
                 "backgroundColor": BG_CHART,
@@ -1943,16 +1969,17 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             lay_m["xaxis"]["title"] = "Títulos en el catálogo (un título puede estar en varios géneros)"
             lay_m["yaxis"]["title"] = "Popularidad mediana TMDB"
             lay_m["xaxis"]["range"] = [0, x_max_global]
-            lay_m["yaxis"]["range"] = [y_min_global, y_max_global]
+            # Eje Y propio por formato: la popularidad de series es ~3 veces la de películas.
+            lay_m["yaxis"]["range"] = [gdf_t["Med_pop"].min() * 0.9, gdf_t["Med_pop"].max() * 1.12]
             lay_m["margin"] = dict(l=8, r=16, t=52, b=8)
             fig_mat.update_layout(**lay_m)
 
             # Etiquetas de zonas
             zona_labels = [
-                (0.98, 0.98, "Muchos títulos\nAlta popularidad",  "right", "top"),
-                (0.02, 0.98, "Pocos títulos\nAlta popularidad",   "left",  "top"),
-                (0.98, 0.02, "Muchos títulos\nBaja popularidad",  "right", "bottom"),
-                (0.02, 0.02, "Pocos títulos\nBaja popularidad",   "left",  "bottom"),
+                (0.98, 0.98, "Muchos títulos<br>Alta popularidad",  "right", "top"),
+                (0.02, 0.98, "Pocos títulos<br>Alta popularidad",   "left",  "top"),
+                (0.98, 0.02, "Muchos títulos<br>Baja popularidad",  "right", "bottom"),
+                (0.02, 0.02, "Pocos títulos<br>Baja popularidad",   "left",  "bottom"),
             ]
             for xr, yr, txt, xa, ya in zona_labels:
                 fig_mat.add_annotation(
@@ -1989,50 +2016,66 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             ["title","popularity","vote_average","type_label"]
         ]
         top_pop = pd.concat([top_pop_movies, top_pop_shows], ignore_index=True)
-        fig_pop = go.Figure()
-        for tipo_val, color in [("Película",C_MOVIE),("Serie",C_SHOW)]:
-            d = top_pop[top_pop["type_label"]==tipo_val].sort_values("popularity")
-            if len(d)==0: continue
+        # Top N más populares: un panel por formato (escalas TMDB distintas),
+        # con el valor al lado de cada barra y el título completo en el tooltip.
+        formatos_pop = formatos_de(tipo)
+        fig_pop = make_subplots(rows=1, cols=len(formatos_pop), horizontal_spacing=0.25,
+                                subplot_titles=[f"{t}s" for t, _ in formatos_pop])
+        for i, (tipo_val, color) in enumerate(formatos_pop, start=1):
+            d = top_pop[top_pop["type_label"] == tipo_val].sort_values("popularity")
+            if d.empty:
+                continue
+            etiquetas = [t if len(t) <= 28 else t[:27] + "…" for t in d["title"]]
             fig_pop.add_trace(go.Bar(
-                x=d["popularity"], y=d["title"].str[:22],
-                orientation="h", name=tipo_val,
+                x=d["popularity"], y=etiquetas, orientation="h", name=tipo_val,
                 marker=dict(color=color, opacity=0.85, line=dict(color="rgba(0,0,0,0)")),
-                hovertemplate="%{y}<br>Popularidad: %{x:.1f}<extra></extra>",
-            ))
+                text=d["popularity"].round(0).astype(int).map(lambda v: f"{v:,}".replace(",", ".")),
+                textposition="outside", textfont=dict(color=C_TEXT, size=10),
+                customdata=np.column_stack([d["title"], d["vote_average"].round(1)]),
+                hovertemplate="<b>%{customdata[0]}</b><br>Popularidad: %{x:,.1f}<br>"
+                              "Calificación: %{customdata[1]}/10<extra></extra>",
+                showlegend=False,
+            ), row=1, col=i)
+            fig_pop.update_xaxes(range=[0, d["popularity"].max() * 1.22], row=1, col=i)
         lay_pop = base_layout(f"Top {top_n} más populares por formato", bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
-        lay_pop["xaxis"]["title"] = "Índice de popularidad"
-        lay_pop["yaxis"]["title"] = ""
-        lay_pop["barmode"] = "stack"
-        lay_pop["xaxis"]["showgrid"] = False
+        lay_pop.pop("xaxis"); lay_pop.pop("yaxis")
+        lay_pop["margin"] = dict(l=8, r=30, t=64, b=8)
         fig_pop.update_layout(**lay_pop)
+        fig_pop.update_xaxes(showgrid=False, tickfont=dict(color=C_MUTED, size=10),
+                             title_text="Índice de popularidad (TMDB)", title_font=dict(color=C_MUTED, size=10))
+        fig_pop.update_yaxes(tickfont=dict(color=C_MUTED, size=10), dtick=1)
+        fig_pop.update_annotations(font=dict(size=11, color=C_MUTED))
+        alto_top = f"{max(320, 26 * top_n + 110)}px"
 
-        rows_pg = []
-        for _, row in df.dropna(subset=["genres"]).iterrows():
-            for g in row["genres"].split(", "):
-                rows_pg.append({"Género":g,"popularity":row["popularity"]})
-        pgdf = pd.DataFrame(rows_pg, columns=['Género', 'popularity'])
-        top_pg = pgdf.groupby("Género")["popularity"].mean().nlargest(top_n).reset_index()
-        top_pg.columns = ["Género","Popularidad promedio"]
-        top_pg = top_pg.sort_values("Popularidad promedio")
-
-        fig_pg = go.Figure(go.Bar(
-            x=top_pg["Popularidad promedio"], y=top_pg["Género"],
-            orientation="h",
-            marker=dict(
-                color=top_pg["Popularidad promedio"],
-                colorscale=[[0,"rgba(16,185,129,0.3)"],[1,C_ACCENT4]],
-                showscale=False, line=dict(color="rgba(0,0,0,0)")
-            ),
-            text=top_pg["Popularidad promedio"].round(1),
-            textposition="outside", textfont=dict(color=C_TEXT, size=10),
-            hovertemplate="%{y}: %{x:.1f}<extra></extra>",
-        ))
-        lay_pg = base_layout(f"Top {top_n} géneros por popularidad promedio", bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
-        lay_pg["xaxis"]["title"] = "Popularidad promedio (TMDB)"
-        lay_pg["yaxis"]["title"] = ""
-        lay_pg["xaxis"]["showgrid"] = False
-        lay_pg["margin"] = dict(l=8, r=50, t=44, b=8)
-        fig_pg.update_layout(**lay_pg, xaxis_range=[0, top_pg["Popularidad promedio"].max() * 1.18] if not top_pg.empty else None)
+        # Géneros por popularidad mediana: un panel por formato, solo géneros
+        # con >= min_gen títulos (evita que pocos títulos o la escala de series
+        # distorsionen el ranking).
+        formatos = formatos_de(tipo)
+        fig_pg = make_subplots(rows=1, cols=len(formatos), horizontal_spacing=0.22,
+                               subplot_titles=[f"{t}s" for t, _ in formatos])
+        for i, (tipo_val, color_fmt) in enumerate(formatos, start=1):
+            st = stats_genero(df[df["type_label"] == tipo_val], min_gen).dropna(subset=["rank_pop"])
+            top_pg = st.nsmallest(top_n, "rank_pop").sort_values("PopMed")
+            fig_pg.add_trace(go.Bar(
+                x=top_pg["PopMed"], y=top_pg["Género"], orientation="h", name=tipo_val,
+                marker=dict(color=color_fmt, opacity=0.85, line=dict(color="rgba(0,0,0,0)")),
+                text=top_pg["PopMed"].round(1), textposition="outside",
+                textfont=dict(color=C_TEXT, size=10),
+                customdata=top_pg["Cantidad"],
+                hovertemplate="%{y}: mediana %{x:.1f}<br>%{customdata:,} títulos<extra></extra>",
+                showlegend=False,
+            ), row=1, col=i)
+            if not top_pg.empty:
+                fig_pg.update_xaxes(range=[0, top_pg["PopMed"].max() * 1.25], row=1, col=i)
+        lay_pg = base_layout(f"Top {top_n} géneros por popularidad mediana (mín. {min_gen} títulos/género)",
+                             bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
+        lay_pg["margin"] = dict(l=8, r=30, t=64, b=8)
+        lay_pg.pop("xaxis"); lay_pg.pop("yaxis")
+        fig_pg.update_layout(**lay_pg)
+        fig_pg.update_xaxes(showgrid=False, tickfont=dict(color=C_MUTED, size=10),
+                            title_text="Popularidad mediana (TMDB)", title_font=dict(color=C_MUTED, size=10))
+        fig_pg.update_yaxes(tickfont=dict(color=C_MUTED, size=10))
+        fig_pg.update_annotations(font=dict(size=11, color=C_MUTED))
 
         rows_cp = []
         for _, row in df.dropna(subset=["country"]).iterrows():
@@ -2057,7 +2100,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             textposition="outside", textfont=dict(color=C_TEXT, size=10),
             hovertemplate="%{y}: %{x:.2f}<extra></extra>",
         ))
-        lay_cp = base_layout(f"Top {top_n} países con mejor calificación promedio (mín. 30 títulos)", bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
+        lay_cp = base_layout(f"Top {top_n} países con mejor calificación promedio — {nombre_tipo} (mín. 30 títulos)", bg=BG_CHART, text=C_TEXT, muted=C_MUTED, border=C_BORDER)
         lay_cp["xaxis"]["title"] = "Calificación promedio (0–10)"
         lay_cp["yaxis"]["title"] = ""
         lay_cp["xaxis"]["showgrid"] = False
@@ -2109,9 +2152,11 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
             html.Div(style={"marginTop":"16px"}),
             dbc.Row([
                 dbc.Col(card(dcc.Graph(figure=fig_pop, config={"displayModeBar":False,"responsive":True},
-                             style={"height":"320px"}), padding="16px"), xs=12, lg=5),
+                             style={"height": alto_top}), padding="16px"), width=12),
+            ], className="g-3 mb-3"),
+            dbc.Row([
                 dbc.Col(card(dcc.Graph(figure=fig_pg, config={"displayModeBar":False,"responsive":True},
-                             style={"height":"320px"}), padding="16px"), xs=12, lg=7),
+                             style={"height": alto_top}), padding="16px"), width=12),
             ], className="g-3 mb-3"),
             dbc.Row([
                 dbc.Col(card(dcc.Graph(figure=fig_cp, config={"displayModeBar":False,"responsive":True},
@@ -2125,7 +2170,7 @@ def render_tab(tab, tipo, years, top_n, theme, min_votos, min_titulos_genero, cu
 
 if __name__ == "__main__":
     print("=" * 55)
-    print("  StreamView Analytics — Dashboard EP1 (Dark)")
+    print("  StreamView Analytics — Dashboard EFT")
     print("  Abrir en: http://127.0.0.1:8050")
     print("=" * 55)
     app.run(debug=False, host="127.0.0.1", port=8050)
